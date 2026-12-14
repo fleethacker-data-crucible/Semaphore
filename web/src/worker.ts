@@ -3,12 +3,19 @@
 // (aggregated rows, value counts, a profile). Same code as the page would run: src/core.
 
 import { type Catalog, indexCatalog } from '../../src/core/catalog.ts';
-import { checkCsvSize, readCsv } from '../../src/core/csv.ts';
+import { checkCsvSize, CSV_PROGRESS_BYTES, readCsv, readCsvYielding } from '../../src/core/csv.ts';
 import { runPlan, type TableRows } from '../../src/core/engine.ts';
 import type { QueryPlan } from '../../src/core/planner.ts';
+import { registerReshaping } from '../../src/core/reshape.ts';
+import * as reshapingImpl from '../../src/core/reshape-impl.ts';
+
+// Fields made by cleaning steps are read here too, so their code is part of the worker.
+registerReshaping(reshapingImpl);
 import { countValues, findDuplicates } from '../../src/core/quality.ts';
 
-const tables: TableRows = {};
+// No prototype: a table name can only ever be a table, never Object's machinery (csv.ts also
+// prefixes such names, so this is the second lock on the same door).
+const tables: TableRows = Object.create(null) as TableRows;
 
 type Request =
   | { id: number; type: 'load'; name: string; blob: Blob }
@@ -22,8 +29,13 @@ async function answer(m: Request): Promise<unknown> {
   switch (m.type) {
     case 'load': {
       // The Blob is read here, so the page never holds the text; it is let go once the rows are built.
+      // A large file yields so the page can show "Reading parts.csv: 40%" (#82).
       checkCsvSize(m.blob.size);
-      const t = readCsv(m.name, await m.blob.text());
+      const text = await m.blob.text();
+      const t =
+        m.blob.size >= CSV_PROGRESS_BYTES
+          ? await readCsvYielding(m.name, text, (ratio) => scope.postMessage({ id: m.id, progress: ratio }))
+          : readCsv(m.name, text);
       tables[t.name] = t.rows;
       return { name: t.name, rows: t.rows.length, columns: t.columns, profile: t.profile, notes: t.notes };
     }

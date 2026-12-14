@@ -3,6 +3,8 @@
 // previewed elsewhere) Semaphore still works on sample data and CSV files, and saves to this
 // browser only.
 
+import { readLocal, writeLocal } from './storage.ts';
+
 const TOKEN_KEY = 'semaphore.session';
 const TAB_KEY = 'semaphore.tab';
 
@@ -12,6 +14,8 @@ export interface ServerSource {
   kind: string;
   provider: string;
   placeholders?: 'question' | 'native';
+  /** For kind 'aws-rds': the database engine (postgres, aurora-postgresql, mysql, mariadb, aurora-mysql, sqlserver, oracle). */
+  engine?: string;
 }
 
 export interface ServerInfo {
@@ -286,11 +290,14 @@ export function cameWithLaunchCode(): boolean {
 }
 
 // ---- Presence (#80, contract 3) -------------------------------------------------------------
-// The tab owns the server (TechStack lifecycle rules): a heartbeat every 5 s; one at once when the
-// page is shown again (pageshow, after a back/forward-cache restore) and when the tab comes back to
-// the front (visibilitychange to visible), so a throttled background tab is never late; and a
-// "leaving" beacon on pagehide, after which nothing but the beacon goes out until the page is shown
-// again (on close the browser fires visibilitychange after pagehide, and a beat then would cancel it).
+// The tab owns the server (TechStack lifecycle rules): a heartbeat every 5 s from a dedicated
+// worker, because Edge and Chrome throttle a hidden page's timers to about once a minute after five
+// minutes and a worker's timer is not throttled that way; one at once when the page is shown again
+// (pageshow, after a back/forward-cache restore) and when the tab comes back to the front
+// (visibilitychange to visible); and a "leaving" beacon on pagehide, after which nothing but the
+// beacon goes out until the page is shown again (on close the browser fires visibilitychange after
+// pagehide, and a beat then would cancel it). A worker cannot help a tab Edge has put to sleep:
+// IT excludes http://127.0.0.1:8800 from sleeping tabs (tools/env-check).
 
 export const HEARTBEAT_MS = 5000;
 export type BeatResult = 'ok' | 'network' | 'session' | 'other';
@@ -325,13 +332,65 @@ function leaveBeacon(): void {
   }
 }
 
+/** The small surface createHeartbeatTimer needs. Tests pass fakes; the page passes the browser. */
+export interface HeartbeatTimerHost {
+  setInterval: (fn: () => void, ms: number) => unknown;
+  clearInterval: (id: unknown) => void;
+  Worker?: new (url: string) => { onmessage: (() => void) | null; terminate(): void };
+  Blob?: new (parts: BlobPart[], options?: { type?: string }) => Blob;
+  createObjectURL?: (blob: Blob) => string;
+  revokeObjectURL?: (url: string) => void;
+}
+
+/**
+ * The 5 s heartbeat clock (#80). A dedicated worker when the browser has one: its timer keeps
+ * firing after the page has been in the background long enough for intensive timer throttling.
+ * Falls back to the page's setInterval where Worker or Blob is missing (tests, very old browsers).
+ * The script is a fixed setInterval; the interval is a whole number of milliseconds, nothing else.
+ */
+export function createHeartbeatTimer(host: HeartbeatTimerHost): { set: (fn: () => void, ms: number) => unknown; clear: (id: unknown) => void } {
+  return {
+    set(fn, ms) {
+      const n = Math.max(1000, Math.floor(Number(ms)) || HEARTBEAT_MS);
+      const WorkerCtor = host.Worker;
+      const BlobCtor = host.Blob;
+      if (!WorkerCtor || !BlobCtor || !host.createObjectURL) return host.setInterval(fn, n);
+      let url = '';
+      try {
+        const blob = new BlobCtor([`setInterval(function(){postMessage(0)},${n})`], { type: 'text/javascript' });
+        url = host.createObjectURL(blob);
+        const worker = new WorkerCtor(url);
+        worker.onmessage = () => fn();
+        return worker;
+      } catch {
+        return host.setInterval(fn, n);
+      } finally {
+        if (url) host.revokeObjectURL?.(url);
+      }
+    },
+    clear(id) {
+      const worker = id as { terminate?: () => void } | null;
+      if (worker && typeof worker.terminate === 'function') worker.terminate();
+      else host.clearInterval(id);
+    },
+  };
+}
+
 function browserPresence(): PresenceEnv {
   const target = (t: 'window' | 'document') => (t === 'window' ? window : document);
+  const clock = createHeartbeatTimer({
+    setInterval: (fn, ms) => window.setInterval(fn, ms),
+    clearInterval: (id) => window.clearInterval(id as number),
+    Worker: typeof Worker === 'undefined' ? undefined : (Worker as unknown as HeartbeatTimerHost['Worker']),
+    Blob: typeof Blob === 'undefined' ? undefined : Blob,
+    createObjectURL: (blob) => URL.createObjectURL(blob),
+    revokeObjectURL: (url) => URL.revokeObjectURL(url),
+  });
   return {
     beat: beatOnce,
     leave: leaveBeacon,
-    setInterval: (fn, ms) => window.setInterval(fn, ms),
-    clearInterval: (id) => window.clearInterval(id as number),
+    setInterval: (fn, ms) => clock.set(fn, ms),
+    clearInterval: (id) => clock.clear(id),
     on: (t, type, fn) => target(t).addEventListener(type, fn),
     off: (t, type, fn) => target(t).removeEventListener(type, fn),
     isHidden: () => document.visibilityState === 'hidden',
@@ -457,6 +516,24 @@ export const knownEtag = (kind: DocKind, id: string): string | undefined => etag
 export function rememberEtag(kind: DocKind, id: string, tag: string | null | undefined): void {
   if (tag) etags.set(tagKey(kind, id), unquote(tag));
   else etags.delete(tagKey(kind, id));
+  if (kind === 'hoists' && tag) rememberSavedEtag(id, unquote(tag));
+}
+
+// The version of the working copy's hoist that this browser last saved or loaded, kept beyond the
+// page's life (lib/save-queue.ts readVersion): on the next page load the first save can tell a
+// folder copy someone else saved since from the one this browser already knew.
+const SAVED_ETAG_KEY = 'semaphore.savedEtag';
+
+export function rememberSavedEtag(id: string, etag: string | null): void {
+  if (etag) writeLocal(SAVED_ETAG_KEY, { id, etag });
+  else if (savedEtag('hoists', id)) writeLocal(SAVED_ETAG_KEY, null);
+}
+
+/** The persisted version for this hoist, or null when this browser never saved or loaded it. */
+export function savedEtag(kind: DocKind, id: string): string | null {
+  if (kind !== 'hoists') return null;
+  const v = readLocal<{ id?: unknown; etag?: unknown }>(SAVED_ETAG_KEY);
+  return v && v.id === id && typeof v.etag === 'string' ? v.etag : null;
 }
 
 /** True for the 409 a save gets when the folder's copy changed since this page last read or wrote it. */

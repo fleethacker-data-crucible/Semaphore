@@ -68,6 +68,12 @@ export interface AskLog {
   updated: string;
 }
 
+/**
+ * The key a drafted (not reviewed) answer is counted under in the same weekly ask file, so the share
+ * of answers that were reviewed can be worked out (answer-quality.ts). No playbook entry has this id.
+ */
+export const DRAFTED_ASK = '~drafted';
+
 export const askLogId = (user: string, week: string) => `asks-${userSlug(user)}-${week}`;
 
 export function isAskLog(raw: unknown): raw is AskLog {
@@ -207,6 +213,12 @@ export function impactFor(entries: readonly PlaybookEntry[], logs: readonly AskL
   const marks = bzCount(bz, mine, week);
   if (thisWeek === 0 && marks === 0 && waiting === 0) return null;
   return { thisWeek, lastWeek, top, bz: marks, waiting };
+}
+
+/** The welcome page's line: what the number is, and nothing when there is nothing to say. */
+export function impactLine(thisWeek: number): string | null {
+  if (thisWeek <= 0) return null;
+  return `Your reviewed answers were shown ${thisWeek} time${thisWeek === 1 ? '' : 's'} this week.`;
 }
 
 // ---------------------------------------------------------------------------------------------

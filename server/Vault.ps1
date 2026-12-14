@@ -20,9 +20,10 @@
 # Lazarette Lite fallback (secret-only, docs/VAULT.md): when Lazarette is not running, Resolve-SemVaultSecrets
 # falls back to Lazarette Lite by variable name (Get-SemVaultLiteSecrets below). Only the
 # vault-unavailable error falls back; pairing, lock, rate-limit and seal errors never do.
-# The main loop reads the secrets for the one source a request names (Resolve-SemVaultSecrets, the one seam)
-# and hands the values to the worker with that request. They live in memory for that request only, are
-# never logged, returned or written, and are scrubbed from error text (Get-SemVaultSafeText).
+# The worker that serves a request reads the secrets for the one source it names (Resolve-SemVaultSecrets, the
+# one seam, through Get-SemVaultForRequest in the worker script of Query.ps1), so a slow or locked Lazarette
+# never holds the main loop. They live in memory for that request only (Clear-SemVaultRequest when it ends),
+# are never logged, returned or written, and are scrubbed from error text (Get-SemVaultSafeText).
 # =============================================================================
 
 . (Join-Path $PSScriptRoot 'Lazarette.Client.ps1')
@@ -43,6 +44,15 @@ $script:SemVaultRoles = @{
     athena          = $script:SemVaultAwsRoles
     'redshift-data' = $script:SemVaultAwsRoles
     foundry         = @(@{ Role = 'token'; Optional = $false })
+    # An aws-rds source signing in with IAM (Aws.ps1): the AWS session that signs the token, and optionally the database user.
+    'aws-rds-iam'   = @($script:SemVaultAwsRoles + @(@{ Role = 'user'; Optional = $true }))
+}
+
+function Get-SemVaultRoleKey {
+    # The key of $script:SemVaultRoles for a sources.json entry: its provider, except an aws-rds source with "auth": "iam".
+    param($Raw, [string]$Provider)
+    if ($Provider -eq 'odbc' -and ([string](Get-SemJsonProp $Raw 'kind')).ToLowerInvariant() -eq 'aws-rds' -and ([string](Get-SemJsonProp $Raw 'auth')).ToLowerInvariant() -eq 'iam') { return 'aws-rds-iam' }
+    return $Provider
 }
 
 # ---------------------------------------------------------------------------
@@ -60,6 +70,7 @@ function Test-SemVaultBlock {
     if ($null -ne (Get-SemJsonProp $Raw 'vaultItem')) { return '"vaultItem" is no longer read: Semaphore reads the secrets Lazarette shares with it, by variable name. Write "vault": { "password": "SMDATS_PASSWORD", "user": "SMDATS_USER" } (docs/VAULT.md).' }
     $vault = Get-SemRawVault $Raw
     if ($null -eq $vault) { return $null }
+    $Provider = Get-SemVaultRoleKey -Raw $Raw -Provider $Provider
     $roles = $script:SemVaultRoles[$Provider]
     if ($null -eq $roles) { return "The $Provider provider does not use Lazarette." }
     $known = @($roles | ForEach-Object { $_.Role })
@@ -91,7 +102,7 @@ function Get-SemVaultNeeds {
     param($Source)
     $vault = Get-SemSourceVault $Source
     if ($null -eq $vault) { return $null }
-    $roles = foreach ($r in @($script:SemVaultRoles[[string]$Source.provider])) {
+    $roles = foreach ($r in @($script:SemVaultRoles[(Get-SemVaultRoleKey -Raw $Source.raw -Provider ([string]$Source.provider))])) {
         $name = Get-SemJsonProp $vault $r.Role
         if ($name) { @{ Role = $r.Role; Name = [string]$name; Optional = [bool]$r.Optional } }
     }
@@ -122,7 +133,7 @@ function Initialize-SemVault {
     param([string]$Root = '')
     $paired = Test-SemVaultPaired
     $problem = $null
-    if (-not $paired) { $problem = 'Semaphore is not paired with Lazarette. In Lazarette open Settings > Tools, pair a tool named Semaphore, then run Semaphore-CLI.bat vault pair and paste the code.' }
+    if (-not $paired) { $problem = 'Semaphore is not paired with Lazarette. In Lazarette open Settings > Tools, pair a tool named Semaphore, then paste the code in Semaphore under Settings > Lazarette (or run Semaphore-CLI.bat vault pair).' }
     return @{ Paired = $paired; Problem = $problem }
 }
 
@@ -246,10 +257,75 @@ function Get-SemVaultLiteNames {
 # ---------------------------------------------------------------------------
 # Status (GET /api/vault, vault status): names and states only, never a value
 # ---------------------------------------------------------------------------
+# The share states Lazarette last reported, kept for a minute: the tool protocol has no state-only call, so each
+# check is a real read that returns the values (dropped at once) and is written to Lazarette's log. Opening the
+# Settings page twice in a minute asks once. Pairing or unpairing clears it.
+$script:SemVaultStatusCacheSec = 60
+$script:SemVaultStatusCache = $null
+
+function Clear-SemVaultStatusCache { $script:SemVaultStatusCache = $null }
+
+$script:SemVaultStatePath = '/peer/tools/v1/state'
+$script:SemVaultProbeName = 'SEMAPHORE_PAIRING_CHECK'
+
+function Get-SemVaultLiveState {
+    <#
+      Asks the running Lazarette whether it still knows Semaphore's pairing, so "paired" is Lazarette's answer and
+      not only that a pairing file exists. Returns 'ok' | 'not-paired' | 'expired' | 'locked' | 'not-running', or
+      throws a Lazarette.Client.ps1-style message. Uses Lazarette's state call (POST /peer/tools/v1/state, the
+      one-time HMAC proof and no names; an 'ok' or 'expired' answer carries Lazarette's MAC). A Lazarette without
+      that call (404) is asked for one name nobody shares instead (SEMAPHORE_PAIRING_CHECK): its answer, or its
+      refusal, says the same. No value is read either way.
+    #>
+    param([int]$Port = (Get-LzClientPort))
+    if (-not (Test-SemVaultPaired)) { return 'not-paired' }
+    $C = $script:LzClient
+    $pair = Get-LzClientPairing $script:SemVaultTool
+    $r = $null
+    try {
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $nb = New-Object byte[] 24; try { $rng.GetBytes($nb) } finally { $rng.Dispose() }
+        $nonce = ConvertTo-LzClientB64Url $nb
+        $time = [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $msg = @($C.Label, 'POST', $script:SemVaultStatePath, $pair.Id, $time, $nonce) -join "`n"
+        $proof = ConvertTo-LzClientB64Url (Get-LzClientHmac -Key $pair.Secret -Data ([Text.Encoding]::UTF8.GetBytes($msg)))
+        $req = [ordered]@{ tool = $pair.Id; nonce = $nonce; time = [long]$time; proof = $proof } | ConvertTo-Json -Compress
+        try { $r = Invoke-LzClientPost -Port $Port -Path $script:SemVaultStatePath -Json $req }
+        catch { if ("$_" -like 'Lazarette is not running*') { return 'not-running' }; throw }
+        if ($r.Status -eq 200 -and $null -ne $r.Json) {
+            $state = [string]$r.Json.state
+            if ($state -eq 'ok' -or $state -eq 'expired') {
+                $want = @(($C.Label + ' state'), $pair.Id, $nonce, $state) -join "`n"
+                $mac = $null; try { $mac = ConvertFrom-LzClientB64Url ([string]$r.Json.mac) } catch { $mac = $null }
+                if ([string]$r.Json.nonce -ne $nonce -or -not (Test-LzClientBytesEqual (Get-LzClientHmac -Key $pair.Secret -Data ([Text.Encoding]::UTF8.GetBytes($want))) $mac)) { throw 'The answer did not come from Lazarette for this pairing (check failed).' }
+                return $state
+            }
+            if ($state -eq 'not-paired' -or $state -eq 'locked') { return $state }
+            throw "Lazarette answered the check with an unknown state '$state'."
+        }
+        if ($r.Status -eq 423) { return 'locked' }
+        if ($r.Status -eq 401) { return 'not-paired' }
+    } finally { [Array]::Clear($pair.Secret, 0, $pair.Secret.Length) }
+    # No state call in this Lazarette (404, or an older answer): one name nobody shares, with no value to read.
+    try {
+        $got = Get-LazaretteToolSecrets -Tool $script:SemVaultTool -Names @($script:SemVaultProbeName) -Purpose 'Semaphore pairing check' -Port $Port
+        $got = $null
+        return 'ok'
+    } catch {
+        $m = [string]$_.Exception.Message
+        if ($m -like 'Lazarette is not running*') { return 'not-running' }
+        if ($m -match '\(locked\)') { return 'locked' }
+        if ($m -match '\(not-paired\)') { return 'not-paired' }
+        if ($m -match '\(expired\)') { return 'expired' }
+        throw
+    }
+}
+
 function Get-SemVaultStatus {
     # paired / running / locked, which source reads which share, and which shares Lazarette has for Semaphore.
-    # When paired and running it asks Lazarette once for every share the sources name; the values are dropped at once.
-    param([string]$HomeDir)
+    # When paired and running it asks Lazarette once for every share the sources name; the values are dropped at
+    # once and the states are kept for 60 s (-NoCache asks again).
+    param([string]$HomeDir, [switch]$NoCache, [datetime]$Now = (Get-Date))
     $sources = New-Object System.Collections.Generic.List[object]
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($s in @(Get-SemSources -HomeDir $HomeDir)) {
@@ -283,7 +359,34 @@ function Get-SemVaultStatus {
             $out.problem += ' Lazarette Lite is answering for some of these names.'
         }
     }
-    if (-not $out.paired -or -not $out.running -or $names.Count -eq 0) { return $out }
+    if (-not $out.paired -or -not $out.running) { return $out }
+    $cacheKey = ($names | ForEach-Object { $_.ToUpperInvariant() } | Sort-Object) -join ','
+    $cache = $script:SemVaultStatusCache
+    if ($names.Count -eq 0) {
+        # No source reads a share: still ask Lazarette, so "paired" is its answer, not just a file on this computer.
+        if (-not $NoCache -and $null -ne $cache -and $cache.Key -eq '' -and ($Now - $cache.At).TotalSeconds -lt $script:SemVaultStatusCacheSec) {
+            $live = $cache.Live
+        } else {
+            try { $live = Get-SemVaultLiveState }
+            catch { $out.problem = (ConvertTo-SemVaultError -Message ([string]$_.Exception.Message)).Message; $out.checked = 'error'; return $out }
+            $script:SemVaultStatusCache = @{ Key = ''; At = $Now; Live = $live; Shared = @(); NotShared = @() }
+        }
+        $out.checked = $live
+        switch ($live) {
+            'ok' { $out.locked = $false; $out.problem = $null; $out.store = 'lazarette' }
+            'locked' { $out.locked = $true; $out.problem = 'Lazarette is locked. Unlock Lazarette in its window and try again.' }
+            'expired' { $out.locked = $false; $out.problem = 'Lazarette asks you to allow Semaphore again: open Lazarette, Settings > Tools, and choose Allow for Semaphore.' }
+            'not-running' { $out.running = $false; $out.problem = 'Lazarette is not running on this computer. Start it and unlock it.' }
+            default { $out.paired = $false; $out.problem = "Lazarette does not know Semaphore's pairing (it was removed or paired again). In Lazarette open Settings > Tools, pair Semaphore again, then run Semaphore-CLI.bat vault pair." }
+        }
+        return $out
+    }
+    if (-not $NoCache -and $null -ne $cache -and $cache.Key -eq $cacheKey -and ($Now - $cache.At).TotalSeconds -lt $script:SemVaultStatusCacheSec) {
+        $out.locked = $false; $out.problem = $null
+        $out.store = 'lazarette'
+        $out.shared = @($cache.Shared); $out.notShared = @($cache.NotShared); $out.cachedAt = $cache.At.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        return $out
+    }
     $shared = New-Object System.Collections.Generic.List[string]
     $missing = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $names.Count; $i += 32) {
@@ -308,6 +411,7 @@ function Get-SemVaultStatus {
     $out.store = 'lazarette'
     $out.shared = $shared.ToArray()
     $out.notShared = $missing.ToArray()
+    $script:SemVaultStatusCache = @{ Key = $cacheKey; At = $Now; Shared = @($shared.ToArray()); NotShared = @($missing.ToArray()) }
     return $out
 }
 
@@ -376,6 +480,17 @@ function Set-SemVaultRequest {
     $script:SemVaultRequest = $Context
 }
 
+function Clear-SemVaultRequest {
+    # Worker, when a request ends: the values are overwritten in their hashtable before the context is dropped, so
+    # the idle runspace holds no secret while it waits for the next request.
+    $c = $script:SemVaultRequest
+    if ($null -ne $c -and $c -is [hashtable] -and $c.ContainsKey('Values') -and $c.Values -is [hashtable]) {
+        foreach ($k in @($c.Values.Keys)) { $c.Values[$k] = $null }
+        $c.Values.Clear()
+    }
+    $script:SemVaultRequest = $null
+}
+
 function Get-SemVaultValue {
     param([string]$Role)
     $c = $script:SemVaultRequest
@@ -439,7 +554,36 @@ function Register-SemVaultPairing {
 }
 
 function Unregister-SemVaultPairing {
+    Clear-SemVaultStatusCache
     return [bool](Unregister-LazaretteToolPairing -Tool $script:SemVaultTool)
+}
+
+function Invoke-SemVaultPairRoute {
+    # POST /api/vault/pair { code }, from the Settings screen. Every refusal is the one fixed sentence, so
+    # no error can repeat the code, and the request's copies are dropped before the answer goes out.
+    param($Req)
+    $refusal = 'That is not a Lazarette pairing code. In Lazarette open Settings > Tools, pair Semaphore and copy the code that starts with lztl1.'
+    $raw = $null
+    if ($Req.Json -is [Management.Automation.PSCustomObject] -and $Req.Json.PSObject.Properties['code']) { $raw = $Req.Json.PSObject.Properties['code'].Value }
+    if ($raw -isnot [string] -or $raw.Length -lt 1 -or $raw.Length -gt 256) { $raw = $null; $Req.Json = $null; Send-SemError 400 'vault-code' $refusal; return }
+    $secure = New-Object Security.SecureString
+    $ok = $false
+    try {
+        foreach ($ch in $raw.ToCharArray()) { $secure.AppendChar($ch) }
+        [void](Register-SemVaultPairing -Code $secure)
+        $ok = $true
+    } catch {
+        $ok = $false
+    } finally {
+        $secure.Dispose()
+        $raw = $null
+        $Req.Json = $null
+        if ($Req.Body -is [byte[]]) { [Array]::Clear($Req.Body, 0, $Req.Body.Length) }
+    }
+    if (-not $ok) { Send-SemError 400 'vault-code' $refusal; return }
+    Write-SemLog 'INFO' 'Paired with Lazarette from the Settings screen'
+    Clear-SemVaultStatusCache
+    Send-SemJson 200 (Get-SemVaultStatus -HomeDir $script:Sem.Home)
 }
 
 # ---------------------------------------------------------------------------

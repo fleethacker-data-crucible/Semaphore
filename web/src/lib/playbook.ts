@@ -9,12 +9,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type AwayNotice, isAwayNotice } from '../../../src/core/away.ts';
 import { type Edition, isEdition, isReportSchedule, isUsageLog, type ReportSchedule, type UsageLog } from '../../../src/core/reports.ts';
-import { type AskLog, addBz, type BzLog, bumpAsk, expiredIds, isAskLog, isBzLog, withUses } from '../../../src/core/impact.ts';
+import { type AskLog, addBz, type BzLog, bumpAsk, DRAFTED_ASK, expiredIds, isAskLog, isBzLog, withUses } from '../../../src/core/impact.ts';
 import { isEntry, isQuestion, type PlaybookEntry, type QuestionItem, withAskers } from '../../../src/core/playbook.ts';
 import { emptyOverrides, isStyleOverrides, type StyleOverrides } from '../../../src/core/style.ts';
 import { isSnapshot, type Snapshot } from '../../../src/core/snapshot.ts';
 import { api, type ServerInfo } from './api.ts';
 import { readLocal, writeLocal } from './storage.ts';
+import { usePersonalFeatures, withPersonal } from './features.ts';
 import { configureSkills, mergeMirror, noteAway, recordSkill, recordWatch, setSkillMirror } from './skills.ts';
 
 /**
@@ -65,6 +66,22 @@ function localPut(kind: Kind, doc: Doc): void {
   writeLocal(localKey(kind), all);
 }
 
+/**
+ * The documents that pass their guard. A file someone edited by hand or that was cut short is
+ * dropped with a console warning naming it, so one bad file never takes the page down.
+ */
+export function keepValid<T>(docs: readonly unknown[], what: string, ok: (raw: unknown) => raw is T): T[] {
+  const out: T[] = [];
+  for (const d of docs) {
+    if (ok(d)) out.push(d);
+    else {
+      const id = d && typeof d === 'object' && typeof (d as { id?: unknown }).id === 'string' ? ` "${(d as { id: string }).id.slice(0, 64)}"` : '';
+      console.warn(`Semaphore: skipped a ${what}${id} in the shared folder that is not in the expected shape.`);
+    }
+  }
+  return out;
+}
+
 async function serverAll(kind: Kind): Promise<unknown[]> {
   if (kind !== 'snapshots') return api<unknown[]>(`/api/${kind}?full=1`);
   const list = await api<Array<{ id: string }>>('/api/snapshots');
@@ -88,6 +105,8 @@ export interface PlaybookState {
   where: 'shared folder' | 'this browser';
   saveEntries: (list: PlaybookEntry[]) => Promise<void>;
   saveQuestion: (q: QuestionItem) => Promise<void>;
+  /** Deletes a question (an ask) from the queue: moved to questions\.trash with a server. */
+  removeQuestion: (id: string) => Promise<void>;
   saveSnapshot: (s: Snapshot) => Promise<void>;
   /** The team style card's overrides (team/style): what analysts switched off or pinned. */
   styleOverrides: StyleOverrides;
@@ -102,13 +121,17 @@ export interface PlaybookState {
   editions: Edition[];
   saveReportDoc: (doc: UsageLog | ReportSchedule | Edition) => Promise<void>;
   removeReportDoc: (id: string) => Promise<void>;
-  /** The deployment's switches (settings.json via /api/info "social"). */
+  /** What is on for this person: the deployment's switches, less their own (lib/features.ts). */
   social: SocialSettings;
+  /** The deployment's switches alone (settings.json via /api/info "social"). */
+  deployment: SocialSettings;
   /** Weekly ask counts and BZ marks, everyone's (src/core/impact.ts). */
   asks: AskLog[];
   bz: BzLog[];
   /** A reviewed answer was shown to this person: one more in their own file for this week. */
   recordAsk: (entryId: string) => void;
+  /** A drafted (not reviewed) answer was shown to this person: counted apart, for the reviewed share (answer-quality.ts). */
+  recordDrafted: () => void;
   /** "BZ: this helped". False when they already said it this week, or BZ is off. */
   giveBz: (entryId: string) => Promise<boolean>;
   reload: () => void;
@@ -117,7 +140,9 @@ export interface PlaybookState {
 export function usePlaybook(server: ServerInfo | null, serverChecked: boolean): PlaybookState {
   const user = server?.user || 'analyst';
   const socialRaw = (server as (ServerInfo & { social?: unknown }) | null)?.social;
-  const social = useMemo(() => socialSettings(socialRaw), [JSON.stringify(socialRaw ?? null)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const deployment = useMemo(() => socialSettings(socialRaw), [JSON.stringify(socialRaw ?? null)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const personal = usePersonalFeatures();
+  const social = useMemo(() => withPersonal(deployment, personal), [deployment, personal]);
   const [stored, setEntries] = useState<PlaybookEntry[]>([]);
   const [asks, setAsks] = useState<AskLog[]>([]);
   const [bz, setBz] = useState<BzLog[]>([]);
@@ -160,10 +185,10 @@ export function usePlaybook(server: ServerInfo | null, serverChecked: boolean): 
       setUsage(t.filter((x): x is UsageLog => isUsageLog(x)));
       setSchedules(t.filter((x): x is ReportSchedule => isReportSchedule(x)));
       setEditions(t.filter((x): x is Edition => isEdition(x)));
-      setEntries(e.filter((x): x is PlaybookEntry => isEntry(x)));
-      questionsRef.current = q.filter((x): x is QuestionItem => isQuestion(x)).map(withAskers);
+      setEntries(keepValid(e, 'playbook entry', isEntry));
+      questionsRef.current = keepValid(q, 'question', isQuestion).map(withAskers);
       setQuestions(questionsRef.current);
-      setSnapshots(s.filter((x): x is Snapshot => isSnapshot(x)));
+      setSnapshots(keepValid(s, 'snapshot', isSnapshot));
       setLoaded(true);
     });
     return () => {
@@ -207,6 +232,16 @@ export function usePlaybook(server: ServerInfo | null, serverChecked: boolean): 
       }
     },
     [put],
+  );
+
+  const removeQuestion = useCallback(
+    async (id: string) => {
+      if (server) await api(`/api/questions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      else localRemove('questions', id);
+      questionsRef.current = questionsRef.current.filter((x) => x.id !== id);
+      setQuestions(questionsRef.current);
+    },
+    [server],
   );
 
   const saveSnapshot = useCallback(
@@ -284,13 +319,16 @@ export function usePlaybook(server: ServerInfo | null, serverChecked: boolean): 
 
   const recordAsk = useCallback(
     (entryId: string) => {
+      if (!social.impact) return; // Off means off: no named record of which answers this person viewed.
       const log = bumpAsk(asksRef.current, user, entryId);
       asksRef.current = [...asksRef.current.filter((l) => l.id !== log.id), log];
       setAsks(asksRef.current);
       void put('team', log).catch(() => undefined);
     },
-    [put, user],
+    [put, user, social.impact],
   );
+
+  const recordDrafted = useCallback(() => recordAsk(DRAFTED_ASK), [recordAsk]);
 
   const giveBz = useCallback(
     async (entryId: string) => {
@@ -307,9 +345,9 @@ export function usePlaybook(server: ServerInfo | null, serverChecked: boolean): 
   const entries = useMemo(() => withUses(stored, asks), [stored, asks]);
 
   return {
-    social, asks, bz, recordAsk, giveBz,
+    social, deployment, asks, bz, recordAsk, recordDrafted, giveBz,
     entries, questions, snapshots, loaded, where: server ? 'shared folder' : 'this browser',
-    saveEntries, saveQuestion, saveSnapshot, styleOverrides, saveStyleOverrides, away, saveAway, removeAway,
+    saveEntries, saveQuestion, removeQuestion, saveSnapshot, styleOverrides, saveStyleOverrides, away, saveAway, removeAway,
     usage, schedules, editions, saveReportDoc, removeReportDoc,
     reload: () => setTick((t) => t + 1),
   };

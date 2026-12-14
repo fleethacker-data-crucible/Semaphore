@@ -10,9 +10,9 @@ import { listItems, type StoredItem } from '../lib/api.ts';
 import type { Command } from '../lib/commands.ts';
 
 export type ActionId =
-  | 'new' | 'open' | 'import' | 'download' | 'share' | 'brief' | 'kits' | 'sql' | 'lineage' | 'qlik'
+  | 'new' | 'open' | 'import' | 'download' | 'share' | 'design' | 'assistant' | 'brief' | 'kits' | 'sql' | 'lineage' | 'models'
   | 'playbook' | 'data' | 'leadership' | 'home' | 'undo' | 'redo' | 'ask' | 'draft-page' | 'starter' | 'experiment'
-  | 'theme' | 'skin' | 'ai' | 'examples' | 'help' | 'palette' | 'end' | 'signals';
+  | 'theme' | 'skin' | 'ai' | 'examples' | 'help' | 'palette' | 'end' | 'signals' | 'settings' | 'snapshots';
 
 export type Actions = Record<ActionId, Command>;
 
@@ -41,12 +41,15 @@ export function buildActions(d: CommandDeps): Actions {
     open: a('open', 'Open a saved hoist…', { disabled: !d.hasServer, hint: 'From the Semaphore folder' }),
     import: a('import', 'Import a hoist file…', { keywords: 'upload json' }),
     download: a('download', 'Download this hoist (JSON)', { keywords: 'export save file' }),
-    share: a('share', 'Share as a report…', { hint: 'One HTML file with working filters', keywords: 'export html' }),
+    snapshots: a('snapshots', 'Snapshots…', { disabled: !d.hasServer, hint: 'Save this page as it is, or go back to a saved one', keywords: 'restore version history backup undo save point' }),
+    share: a('share', 'Export or share…', { hint: 'PDF, Excel, PowerPoint, Word, HTML, CSV or JSON', keywords: 'export html pdf excel xlsx powerpoint pptx word docx csv json report download' }),
+    assistant: a('assistant', 'Semaphore assistant', { hint: 'Ask how to do something in Semaphore', keywords: 'help ask ai chat orb question how' }),
+    design: a('design', 'Page design…', { hint: 'Colours, cards, backdrop, type and motion', keywords: 'look style theme palette colour color animation effects' }),
     brief: a('brief', 'Brief me', { hint: 'What this page says, as leadership would read it', keywords: 'summary briefing' }),
     kits: a('kits', 'Flag kits…', { hint: 'Save flags as a kit, or fly a kit on this page', keywords: 'template reuse' }),
     sql: a('sql', 'SQL desk…', { disabled: !d.hasSql, hint: 'Write your own SELECT against a source', keywords: 'query database' }),
     lineage: a('lineage', 'Lineage', { hint: 'Where each flag’s numbers come from', keywords: 'sources trace' }),
-    qlik: a('qlik', 'Import from Qlik…', { keywords: 'qvf script expressions' }),
+    models: a('models', 'Import a model…', { hint: 'Qlik, dbt or Power BI', keywords: 'qlik qvf script dbt metricflow semantic metrics power bi pbip tmdl bim dax' }),
     playbook: a('playbook', 'Playbook', { hint: 'What leadership can ask for, their questions, what needs review' }),
     data: a('data', 'Data', { hint: 'Sources, the catalog, cleaning and links', keywords: 'csv catalog measures fields add' }),
     leadership: a('leadership', 'Leadership view', { hint: 'Ask a question, get an answer', keywords: 'ask view' }),
@@ -61,6 +64,7 @@ export function buildActions(d: CommandDeps): Actions {
     skin: a('skin', `Skin: ${d.skinLabel ?? ''}`, { disabled: d.skinLabel === null, hint: 'Switch to the next skin', keywords: 'look style classic fleet' }),
     ai: a('ai', d.ai?.configured ? (d.ai.on ? 'AI drafting: Fairlead (turn off)' : 'AI drafting: off (turn on)') : 'AI drafting: local rules', { disabled: !d.ai, keywords: 'fairlead model' }),
     examples: a('examples', d.examplesOn ? 'Reviewed examples: on (turn off)' : 'Reviewed examples: off (turn on)', { disabled: d.examplesOn === null, keywords: 'ai privacy' }),
+    settings: a('settings', 'Settings', { hint: 'Look, Lazarette, AI drafting and your feature switches', keywords: 'preferences lazarette pair vault features options' }),
     help: a('help', 'Help and keyboard shortcuts', { shortcut: '?', keywords: 'phrasebook shakedown keys' }),
     palette: a('palette', 'Command palette', { shortcut: 'Ctrl+K' }),
     signals: a('signals', 'Signal Book', { disabled: !d.signalBook, hint: 'Your private flags for what you have tried, and your watch log', keywords: 'skills progress learn watch log' }),
